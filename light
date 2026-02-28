@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Elgato Ring Light CLI controller
+# Usage: light [command] [args]
+
+LIGHT_IP="${ELGATO_LIGHT_IP:-192.168.2.77}"
+LIGHT_PORT="${ELGATO_LIGHT_PORT:-9123}"
+BASE_URL="http://${LIGHT_IP}:${LIGHT_PORT}/elgato"
+
+usage() {
+    cat <<EOF
+Usage: light <command> [args]
+
+Commands:
+  status          Show current light state
+  on              Turn on (optionally: light on [brightness] [temperature])
+  off             Turn off
+  toggle          Toggle on/off
+  brightness <n>  Set brightness (0-100)
+  temp <n>        Set color temperature (143=7000K cool, 344=2900K warm)
+  set <b> <t>     Set brightness and temperature at once
+  info            Show device info
+
+Environment:
+  ELGATO_LIGHT_IP    Light IP address (default: 192.168.2.77)
+  ELGATO_LIGHT_PORT  Light port (default: 9123)
+
+Temperature reference:
+  143 = 7000K (cool/blue)
+  200 = 5000K (neutral)
+  250 = 4000K (warm white)
+  300 = 3300K (warm)
+  344 = 2900K (warmest/orange)
+EOF
+    exit 1
+}
+
+api_get() {
+    curl -sf --connect-timeout 3 "${BASE_URL}/$1"
+}
+
+api_put() {
+    curl -sf --connect-timeout 3 -X PUT "${BASE_URL}/$1" \
+        -H "Content-Type: application/json" \
+        -d "$2"
+}
+
+get_state() {
+    api_get "lights" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)['lights'][0]
+print(json.dumps(d))
+" 2>/dev/null
+}
+
+set_light() {
+    api_put "lights" "{\"numberOfLights\":1,\"lights\":[$1]}" >/dev/null
+}
+
+case "${1:-}" in
+    status)
+        state=$(get_state)
+        if [ -z "$state" ]; then
+            echo "Light unreachable at ${LIGHT_IP}:${LIGHT_PORT}"
+            exit 1
+        fi
+        echo "$state" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+on = 'ON' if d['on'] else 'OFF'
+b = d['brightness']
+t = d['temperature']
+# mired to kelvin approximation
+k = int(1000000 / t) if t > 0 else 0
+print(f'{on}  brightness={b}%  temp={t} (~{k}K)')
+"
+        ;;
+    on)
+        brightness="${2:-}"
+        temp="${3:-}"
+        payload='{"on":1'
+        [ -n "$brightness" ] && payload="${payload},\"brightness\":${brightness}"
+        [ -n "$temp" ] && payload="${payload},\"temperature\":${temp}"
+        payload="${payload}}"
+        set_light "$payload"
+        echo "Light on"
+        ;;
+    off)
+        set_light '{"on":0}'
+        echo "Light off"
+        ;;
+    toggle)
+        state=$(get_state)
+        current=$(echo "$state" | python3 -c "import sys,json; print(json.load(sys.stdin)['on'])")
+        if [ "$current" = "1" ]; then
+            set_light '{"on":0}'
+            echo "Light off"
+        else
+            set_light '{"on":1}'
+            echo "Light on"
+        fi
+        ;;
+    brightness|b)
+        [ -z "${2:-}" ] && echo "Usage: light brightness <0-100>" && exit 1
+        set_light "{\"brightness\":$2}"
+        echo "Brightness: $2%"
+        ;;
+    temp|t)
+        [ -z "${2:-}" ] && echo "Usage: light temp <143-344>" && exit 1
+        set_light "{\"temperature\":$2}"
+        echo "Temperature: $2"
+        ;;
+    set)
+        [ -z "${2:-}" ] || [ -z "${3:-}" ] && echo "Usage: light set <brightness> <temperature>" && exit 1
+        set_light "{\"brightness\":$2,\"temperature\":$3}"
+        echo "Brightness: $2%  Temperature: $3"
+        ;;
+    info)
+        api_get "accessory-info" | python3 -m json.tool
+        ;;
+    *)
+        usage
+        ;;
+esac
